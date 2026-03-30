@@ -361,12 +361,16 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid i
 		ioFD := ioFDs[0]
 		ioFDs = ioFDs[1:]
 		readonly := specutils.IsReadonlyMount(m.Options) || mountConf.ShouldUseOverlayfs()
+		servePath := m.Destination
+		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			servePath = m.Source
+		}
 		cfgs = append(cfgs, connectionConfig{
 			sock:      newSocket(ioFD),
-			mountPath: m.Destination,
+			mountPath: servePath,
 			readonly:  readonly,
 		})
-		log.Infof("Serving %q mapped on FD %d (ro: %t)", m.Destination, ioFD, readonly)
+		log.Infof("Serving %q mapped on FD %d (ro: %t)", servePath, ioFD, readonly)
 	}
 
 	if len(ioFDs) > 0 {
@@ -424,8 +428,10 @@ func (g *Gofer) setupRootFS(spec *specs.Spec, conf *config.Config, goferToHostRP
 	// Convert all shared mounts into slaves to be sure that nothing will be
 	// propagated outside of our namespace.
 	procPath := "/proc"
-	if err := specutils.SafeMount("", "/", "", unix.MS_SLAVE|unix.MS_REC, "", procPath); err != nil {
-		util.Fatalf("error converting mounts: %v", err)
+	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		if err := specutils.SafeMount("", "/", "", unix.MS_SLAVE|unix.MS_REC, "", procPath); err != nil {
+			util.Fatalf("error converting mounts: %v", err)
+		}
 	}
 
 	root := spec.Root.Path
@@ -472,7 +478,7 @@ func (g *Gofer) setupRootFS(spec *specs.Spec, conf *config.Config, goferToHostRP
 	}
 
 	rootfsConf := g.mountConfs[0]
-	if rootfsConf.ShouldUseLisafs() {
+	if rootfsConf.ShouldUseLisafs() && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		// Mount root path followed by submounts.
 		if err := specutils.SafeMount(spec.Root.Path, root, "bind", unix.MS_BIND|unix.MS_REC, "", procPath); err != nil {
 			return fmt.Errorf("mounting root on root (%q) err: %v", root, err)
@@ -488,17 +494,19 @@ func (g *Gofer) setupRootFS(spec *specs.Spec, conf *config.Config, goferToHostRP
 	}
 
 	// Replace the current spec, with the clean spec with symlinks resolved.
-	if err := g.setupMounts(conf, spec.Mounts, root, procPath, goferToHostRPC); err != nil {
-		util.Fatalf("error setting up FS: %v", err)
+	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		if err := g.setupMounts(conf, spec.Mounts, root, procPath, goferToHostRPC); err != nil {
+			util.Fatalf("error setting up FS: %v", err)
+		}
 	}
 
 	// Set up /dev directory is needed.
-	if g.devIoFD >= 0 {
+	if g.devIoFD >= 0 && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		g.setupDev(spec, conf, root, procPath)
 	}
 
 	// Check if root needs to be remounted as readonly.
-	if rootfsConf.ShouldUseLisafs() && (spec.Root.Readonly || rootfsConf.ShouldUseOverlayfs()) {
+	if rootfsConf.ShouldUseLisafs() && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot && (spec.Root.Readonly || rootfsConf.ShouldUseOverlayfs()) {
 		// If root is a mount point but not read-only, we can change mount options
 		// to make it read-only for extra safety.
 		// unix.MS_NOSUID and unix.MS_NODEV are included here not only
